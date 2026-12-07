@@ -1,0 +1,31 @@
+/browser_profile/
+
+/frontend/node_modules/
+/frontend/dist/
+/frontend/.playwright-cli/
+
+/bin/
+
+/.tools/
+
+/.playwright-cli/
+/.impeccable/critique/
+
+# Local scrape data
+/city-square-reviews.json
+
+# Local secrets and generated build/test outputs
+.env
+.env.*
+!.env.example
+/mapscout
+/mapscraper
+/mapscout-patched-scraper
+*.exe
+*.test
+*.prof
+/coverage.out
+
+# OS metadata
+.DS_Store
+Thumbs.db

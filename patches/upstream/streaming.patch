@@ -1,0 +1,549 @@
+--- a/gmaps/job.go
++++ b/gmaps/job.go
+@@ -35,6 +35,8 @@
+ 	ExtractExtraReviews     bool
+ 	WriterManagedCompletion bool
+ 	CompletionTracker       CompletionTracker
++	EnqueuePlace            func(context.Context, scrapemate.IJob) error
++	streamedPlaces          int
+ }
+ 
+ func NewGmapJob(
+@@ -119,6 +121,41 @@
+ 	}
+ }
+ 
++func (j *GmapJob) SetPlaceEnqueuer(fn func(context.Context, scrapemate.IJob) error) {
++	j.EnqueuePlace = fn
++}
++func (j *GmapJob) streamLinks(ctx context.Context, page scrapemate.BrowserPage) error {
++	value, err := page.Eval(`() => [...document.querySelectorAll('div[role="feed"] div[jsaction]>a[href], div[role="feed"] [role="article"] a[href]')].map(a => a.href).filter(h => h.includes('/maps/place/'))`)
++	if err != nil {
++		return err
++	}
++	links, ok := value.([]any)
++	if !ok {
++		return fmt.Errorf("listing links have unexpected type %T", value)
++	}
++	for _, item := range links {
++		href, ok := item.(string)
++		if !ok || href == "" {
++			continue
++		}
++		if !claimDiscovery(ctx, j.Deduper, href) {
++			continue
++		}
++		opts := []PlaceJobOptions{}
++		if j.ExitMonitor != nil {
++			opts = append(opts, WithPlaceJobExitMonitor(j.ExitMonitor))
++			j.ExitMonitor.IncrPlacesFound(1)
++		}
++		if j.WriterManagedCompletion {
++			opts = append(opts, WithPlaceJobWriterManagedCompletion())
++		}
++		if err := j.EnqueuePlace(ctx, NewPlaceJob(j.ID, j.LangCode, href, j.ExtractEmail, j.ExtractExtraReviews, opts...)); err != nil {
++			return err
++		}
++		j.streamedPlaces++
++	}
++	return nil
++}
+ func (j *GmapJob) UseInResults() bool {
+ 	return false
+ }
+@@ -154,7 +191,7 @@
+ 
+ 	var next []scrapemate.IJob
+ 
+-	if strings.Contains(resp.URL, "/maps/place/") {
++	if strings.Contains(resp.URL, "/maps/place/") && claimDiscovery(ctx, j.Deduper, resp.URL) {
+ 		jopts := []PlaceJobOptions{}
+ 		if j.ExitMonitor != nil {
+ 			jopts = append(jopts, WithPlaceJobExitMonitor(j.ExitMonitor))
+@@ -167,7 +204,7 @@
+ 		placeJob := NewPlaceJob(j.ID, j.LangCode, resp.URL, j.ExtractEmail, j.ExtractExtraReviews, jopts...)
+ 
+ 		next = append(next, placeJob)
+-	} else {
++	} else if j.EnqueuePlace == nil {
+ 		doc.Find(`div[role=feed] div[jsaction]>a`).Each(func(_ int, s *goquery.Selection) {
+ 			if href := s.AttrOr("href", ""); href != "" {
+ 				jopts := []PlaceJobOptions{}
+@@ -194,7 +231,7 @@
+ 	}
+ 
+ 	if j.CompletionTracker != nil {
+-		_ = j.CompletionTracker.SeedDiscovered(j.ID, len(next))
++		_ = j.CompletionTracker.SeedDiscovered(j.ID, len(next)+j.streamedPlaces)
+ 	}
+ 
+ 	log.Info(fmt.Sprintf("%d places found", len(next)))
+@@ -258,7 +295,18 @@
+ 
+ 	scrollSelector := `div[role='feed']`
+ 
+-	_, err = scroll(ctx, page, j.MaxDepth, scrollSelector)
++	if j.EnqueuePlace != nil {
++		if err = j.streamLinks(ctx, page); err != nil {
++			resp.Error = err
++			return resp
++		}
++	}
++	_, err = scrollStreaming(ctx, page, j.MaxDepth, scrollSelector, func() error {
++		if j.EnqueuePlace == nil {
++			return nil
++		}
++		return j.streamLinks(ctx, page)
++	})
+ 	if err != nil {
+ 		resp.Error = err
+ 
+@@ -317,80 +365,78 @@
+ 	}`)
+ }
+ 
+-func scroll(ctx context.Context,
+-	page scrapemate.BrowserPage,
+-	maxDepth int,
+-	scrollSelector string,
+-) (int, error) {
+-	expr := `async () => {
+-		const el = document.querySelector("` + scrollSelector + `");
+-		el.scrollTop = el.scrollHeight;
+-
+-		return new Promise((resolve, reject) => {
+-  			setTimeout(() => {
+-    		resolve(el.scrollHeight);
+-  			}, %d);
+-		});
++// scroll waits for newly discovered listing links rather than assuming one
++// unchanged scroll height means Google has finished loading. It preserves links
++// across virtualized feed updates so Process can visit every discovered place.
++func scroll(ctx context.Context, page scrapemate.BrowserPage, maxDepth int, scrollSelector string) (int, error) {
++	return scrollStreaming(ctx, page, maxDepth, scrollSelector, func() error { return nil })
++}
++func scrollStreaming(ctx context.Context, page scrapemate.BrowserPage, maxDepth int, scrollSelector string, onBatch func() error) (int, error) {
++	const expr = `async (selector) => {
++		const feed = document.querySelector(selector);
++		if (!feed) throw new Error('Maps results feed is missing');
++		const seen = window.__mapscoutListingLinks || (window.__mapscoutListingLinks = new Set());
++		const collect = () => {
++			for (const a of feed.querySelectorAll('[role="article"] a[href], div[jsaction] > a[href]')) {
++				if (a.href && a.href.includes('/maps/place/')) seen.add(a.href);
++			}
++		};
++		collect();
++		const before = seen.size;
++		const start = Date.now();
++		let lastChange = start;
++		let previous = before;
++		feed.scrollTop = feed.scrollHeight;
++		while (Date.now() - start < 15000) {
++			await new Promise(resolve => setTimeout(resolve, 250));
++			collect();
++			if (seen.size !== previous) { previous = seen.size; lastChange = Date.now(); }
++			// Google may show loading skeletons while new articles are pending.
++			const loading = [...feed.querySelectorAll('.uj8Yqe .VjANhb')].some(e => e.getClientRects().length);
++			if (seen.size > before && !loading && Date.now() - lastChange >= 1000) break;
++			// The feed can grow after the initial scroll. Keep reaching its new
++			// bottom so the next batch is requested as placeholders resolve.
++			feed.scrollTop = feed.scrollHeight;
++		}
++		// Recreate missing anchors for the upstream parser when Google has
++		// recycled earlier article nodes while scrolling.
++		const current = new Set([...feed.querySelectorAll('div[jsaction] > a[href]')].map(a => a.href));
++		for (const href of seen) {
++			if (current.has(href)) continue;
++			const wrapper = document.createElement('div');
++			wrapper.setAttribute('jsaction', '');
++			const link = document.createElement('a');
++			link.href = href;
++			wrapper.appendChild(link);
++			feed.appendChild(wrapper);
++		}
++		return seen.size - before;
+ 	}`
+-
+-	var currentScrollHeight int
+-	// Scroll to the bottom of the page.
+-	waitTime := 100.
+-	cnt := 0
+-
+-	const (
+-		timeout  = 500
+-		maxWait2 = 2000
+-	)
+-
+ 	for i := 0; i < maxDepth; i++ {
+-		cnt++
+-		waitTime2 := timeout * cnt
+-
+-		if waitTime2 > timeout {
+-			waitTime2 = maxWait2
++		if err := ctx.Err(); err != nil {
++			return i, err
+ 		}
+-
+-		// Scroll to the bottom of the page.
+-		scrollHeight, err := page.Eval(fmt.Sprintf(expr, waitTime2))
++		result, err := page.Eval(expr, scrollSelector)
+ 		if err != nil {
+-			return cnt, err
++			return i, err
+ 		}
+-
+-		// Handle both int and float64 because browser-evaluated numbers may arrive as either type.
+-		var height int
+-
+-		switch v := scrollHeight.(type) {
++		if err := onBatch(); err != nil {
++			return i, err
++		}
++		var added float64
++		switch value := result.(type) {
+ 		case int:
+-			height = v
++			added = float64(value)
+ 		case float64:
+-			height = int(v)
+-		default:
+-			return cnt, fmt.Errorf("scrollHeight is not a number, got %T", scrollHeight)
+-		}
+-
+-		if height == currentScrollHeight {
+-			break
+-		}
+-
+-		currentScrollHeight = height
+-
+-		select {
+-		case <-ctx.Done():
+-			return currentScrollHeight, nil
++			added = value
+ 		default:
++			return i, fmt.Errorf("listing count is not a number, got %T", result)
+ 		}
+-
+-		waitTime *= 1.5
+-
+-		if waitTime > maxWait2 {
+-			waitTime = maxWait2
++		if added == 0 {
++			return i + 1, nil
+ 		}
+-
+-		page.WaitForTimeout(time.Duration(waitTime) * time.Millisecond)
+ 	}
+-
+-	return cnt, nil
++	return maxDepth, nil
+ }
+ 
+ func isGoogleMapsURL(s string) bool {
+--- a/gmaps/place.go
++++ b/gmaps/place.go
+@@ -241,6 +241,15 @@
+ 
+ 	resp.Meta["json"] = raw
+ 
++	// Surface basic details before potentially slow review and email collection.
++	if preview, parseErr := EntryFromJSON(raw); parseErr == nil {
++		preview.ID = j.ParentID
++		if preview.Link == "" {
++			preview.Link = j.GetURL()
++		}
++		emitPreview(&preview)
++	}
++
+ 	if j.ExtractExtraReviews {
+ 		reviewCount := j.getReviewCount(raw)
+ 		if reviewCount > 0 { // download reviews for any place that has them
+--- a/gmaps/preview.go
++++ b/gmaps/preview.go
+@@ -0,0 +1,30 @@
++package gmaps
++
++import (
++	"encoding/json"
++	"os"
++	"sync"
++)
++
++var previewMu sync.Mutex
++
++// emitPreview is best-effort and separate from durable, resume-aware output.
++func emitPreview(entry *Entry) {
++	path := os.Getenv("MAPSCOUT_PREVIEW_FILE")
++	if path == "" || entry == nil || entry.Title == "" {
++		return
++	}
++	data, err := json.Marshal(entry)
++	if err != nil {
++		return
++	}
++	data = append(data, '\n')
++	previewMu.Lock()
++	defer previewMu.Unlock()
++	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
++	if err != nil {
++		return
++	}
++	defer f.Close()
++	_, _ = f.Write(data)
++}
+--- a/gmaps/preview_test.go
++++ b/gmaps/preview_test.go
+@@ -0,0 +1,25 @@
++package gmaps
++
++import (
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestEmitPreview(t *testing.T) {
++	p := filepath.Join(t.TempDir(), "preview.jsonl")
++	if err := os.WriteFile(p, nil, 0600); err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv("MAPSCOUT_PREVIEW_FILE", p)
++	emitPreview(&Entry{Title: "Cafe", PlaceID: "one"})
++	data, err := os.ReadFile(p)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var entry Entry
++	if err := json.Unmarshal(data, &entry); err != nil || entry.Title != "Cafe" || entry.PlaceID != "one" {
++		t.Fatalf("preview: %s, %v", data, err)
++	}
++}
+--- a/gmaps/discovery_key.go
++++ b/gmaps/discovery_key.go
+@@ -0,0 +1,55 @@
++package gmaps
++
++import (
++	"context"
++	"net/url"
++	"regexp"
++	"strings"
++
++	"github.com/gosom/google-maps-scraper/deduper"
++)
++
++var mapDataID = regexp.MustCompile(`(?i)0x[0-9a-f]+:0x[0-9a-f]+`)
++var mapPlaceID = regexp.MustCompile(`!19s([^!/?&]+)`)
++
++// DiscoveryKeys returns available stable aliases, falling back to the URL.
++func DiscoveryKeys(raw string) []string {
++	decoded, err := url.QueryUnescape(raw)
++	if err != nil {
++		decoded = raw
++	}
++	keys := []string{}
++	if id := mapDataID.FindString(decoded); id != "" {
++		keys = append(keys, strings.ToLower(id))
++	}
++	if match := mapPlaceID.FindStringSubmatch(decoded); len(match) > 1 {
++		keys = append(keys, match[1])
++	}
++	if u, err := url.Parse(raw); err == nil {
++		if id := u.Query().Get("query_place_id"); id != "" {
++			keys = append(keys, id)
++		}
++		if len(keys) == 0 {
++			u.RawQuery = ""
++			u.Fragment = ""
++			keys = append(keys, u.String())
++		}
++	}
++	if len(keys) == 0 {
++		keys = append(keys, raw)
++	}
++	return keys
++}
++func DiscoveryKey(raw string) string { return DiscoveryKeys(raw)[0] }
++func claimDiscovery(ctx context.Context, d deduper.Deduper, href string) bool {
++	if d == nil {
++		return true
++	}
++	keys := DiscoveryKeys(href)
++	if aliases, ok := d.(interface {
++		AddIfNotExistsKeys(context.Context, []string) bool
++	}); ok {
++		return aliases.AddIfNotExistsKeys(ctx, keys)
++	}
++	return d.AddIfNotExists(ctx, keys[0])
++}
+--- a/gmaps/discovery_stream_test.go
++++ b/gmaps/discovery_stream_test.go
+@@ -0,0 +1,35 @@
++package gmaps
++
++import (
++	"context"
++	"github.com/gosom/google-maps-scraper/deduper"
++	"github.com/gosom/scrapemate"
++	"testing"
++)
++
++type listingPage struct {
++	scrapemate.BrowserPage
++	links []any
++}
++
++func (p *listingPage) Eval(string, ...any) (any, error) { return p.links, nil }
++func TestStreamingQueuesUniqueBusinessesAcrossBatches(t *testing.T) {
++	d := deduper.New()
++	var jobs []scrapemate.IJob
++	enqueue := func(_ context.Context, j scrapemate.IJob) error { jobs = append(jobs, j); return nil }
++	a := NewGmapJob("one", "en", "coffee", 1, false, "", 0, WithDeduper(d))
++	a.SetPlaceEnqueuer(enqueue)
++	page := &listingPage{links: []any{"https://www.google.com/maps/place/a/data=!1s0x12:0x34!19sChIJabc?foo=1"}}
++	if err := a.streamLinks(context.Background(), page); err != nil {
++		t.Fatal(err)
++	}
++	page.links = []any{"https://www.google.com/maps/place/other/data=!19sChIJabc?foo=2", "https://www.google.com/maps/place/b/data=!1s0x56:0x78"}
++	b := NewGmapJob("two", "en", "bakery", 1, false, "", 0, WithDeduper(d))
++	b.SetPlaceEnqueuer(enqueue)
++	if err := b.streamLinks(context.Background(), page); err != nil {
++		t.Fatal(err)
++	}
++	if len(jobs) != 2 || a.streamedPlaces != 1 || b.streamedPlaces != 1 {
++		t.Fatalf("jobs=%d a=%d b=%d", len(jobs), a.streamedPlaces, b.streamedPlaces)
++	}
++}
+--- a/deduper/hashmap.go
++++ b/deduper/hashmap.go
+@@ -35,6 +35,22 @@
+ 	return true
+ }
+ 
++// AddIfNotExistsKeys atomically claims all aliases for one place.
++func (d *hashmap) AddIfNotExistsKeys(_ context.Context, keys []string) bool {
++	d.mux.Lock()
++	defer d.mux.Unlock()
++	found := false
++	for _, key := range keys {
++		if _, ok := d.seen[d.hash(key)]; ok {
++			found = true
++		}
++	}
++	for _, key := range keys {
++		d.seen[d.hash(key)] = struct{}{}
++	}
++	return !found
++}
++
+ func (d *hashmap) hash(key string) uint64 {
+ 	h := fnv.New64()
+ 	h.Write([]byte(key))
+--- a/runner/filerunner/filerunner.go
++++ b/runner/filerunner/filerunner.go
+@@ -179,6 +179,11 @@
+ 		return err
+ 	}
+ 
++	for _, seed := range seedJobs {
++		if job, ok := seed.(*gmaps.GmapJob); ok {
++			job.SetPlaceEnqueuer(r.app.Enqueue)
++		}
++	}
+ 	exitMonitor.SetSeedCount(len(seedJobs))
+ 
+ 	ctx, cancel := context.WithCancel(ctx)
+--- a/runner/resume/progress.go
++++ b/runner/resume/progress.go
+@@ -12,6 +12,7 @@
+ 	placesFound     int
+ 	placesCompleted int
+ 	marked          bool
++	syncOutput      func() error
+ }
+ 
+ // ProgressTracker tracks per-input discovery and child job completion.
+@@ -42,7 +43,7 @@
+ 	progress.seedDone = true
+ 	progress.placesFound += placesFound
+ 
+-	return t.maybeMarkLocked(inputID, progress)
++	return t.maybeMarkLocked(inputID, progress, progress.syncOutput)
+ }
+ 
+ // ResultPersisted records that one output-producing child was durably handled.
+@@ -56,6 +57,9 @@
+ 
+ 	progress := t.getLocked(inputID)
+ 	progress.placesCompleted++
++	if syncOutput != nil {
++		progress.syncOutput = syncOutput
++	}
+ 
+ 	return t.maybeMarkLocked(inputID, progress, syncOutput)
+ }
+--- a/runner/resume/progress_test.go
++++ b/runner/resume/progress_test.go
+@@ -76,3 +76,12 @@
+ 	require.NoError(t, err)
+ 	require.Equal(t, []string{"synced", "marked"}, marker.events)
+ }
++
++func TestProgressSyncsWhenResultsFinishBeforeDiscovery(t *testing.T) {
++	marker := newRecordingMarker()
++	tracker := resume.NewProgressTracker(marker)
++	require.NoError(t, tracker.ResultPersisted("q1", func() error { marker.events = append(marker.events, "synced"); return nil }))
++	require.Empty(t, marker.events)
++	require.NoError(t, tracker.SeedDiscovered("q1", 1))
++	require.Equal(t, []string{"synced", "marked"}, marker.events)
++}
+--- a/runner/resume/results.go
++++ b/runner/resume/results.go
+@@ -106,6 +106,24 @@
+ 	return true
+ }
+ 
++// AddIfNotExistsKeys atomically claims all aliases for one place.
++func (s *IdentitySet) AddIfNotExistsKeys(_ context.Context, keys []string) bool {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	found := false
++	for _, key := range keys {
++		if _, ok := s.keys[key]; ok {
++			found = true
++		}
++	}
++	for _, key := range keys {
++		if key != "" {
++			s.keys[key] = struct{}{}
++		}
++	}
++	return !found
++}
++
+ // AddEntry records all stable identities for entry.
+ func (s *IdentitySet) AddEntry(entry *gmaps.Entry) {
+ 	if entry == nil {
+@@ -121,6 +139,9 @@
+ 	values := []string{entry.PlaceID, entry.Cid, entry.DataID, entry.Link}
+ 	identities := make([]string, 0, len(values))
+ 
++	if entry.Link != "" {
++		values = append(values, gmaps.DiscoveryKeys(entry.Link)...)
++	}
+ 	for _, value := range values {
+ 		if value = strings.TrimSpace(value); value != "" {
+ 			identities = append(identities, value)
+@@ -277,6 +298,11 @@
+ 		}
+ 
+ 		ids.Add(row[index])
++		if name == "link" {
++			for _, key := range gmaps.DiscoveryKeys(row[index]) {
++				ids.Add(key)
++			}
++		}
+ 	}
+ }
+ 

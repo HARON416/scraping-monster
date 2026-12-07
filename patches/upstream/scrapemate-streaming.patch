@@ -1,0 +1,17 @@
+--- a/scrapemateapp/scrapemateapp.go
++++ b/scrapemateapp/scrapemateapp.go
+@@ -83,6 +83,14 @@
+ 	return g.Wait()
+ }
+ 
++// Enqueue adds a detail job while a seed is running.
++func (app *ScrapemateApp) Enqueue(ctx context.Context, job scrapemate.IJob) error {
++	if app.provider == nil {
++		return errors.New("job provider is not initialized")
++	}
++	return app.provider.Push(ctx, job)
++}
++
+ // Close closes the app.
+ func (app *ScrapemateApp) Close() error {
+ 	if app.cacher != nil {

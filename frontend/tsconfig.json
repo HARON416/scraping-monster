@@ -1,0 +1,1 @@
+{"extends":"@tsconfig/svelte/tsconfig.json","include":["src/**/*.ts","src/**/*.svelte"],"compilerOptions":{"allowJs":true,"checkJs":true,"moduleResolution":"bundler","types":["svelte"]}}

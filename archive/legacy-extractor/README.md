@@ -1,0 +1,1 @@
+Archived snapshot of the original in-house desktop and CLI extraction implementation, retained for reference. Files use a .txt suffix so they are not included in the active Go build. Restore them to a separate checkout before use.

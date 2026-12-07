@@ -1,0 +1,59 @@
+// scroll waits for newly discovered listing links rather than assuming one
+// unchanged scroll height means Google has finished loading. It preserves links
+// across virtualized feed updates so Process can visit every discovered place.
+func scroll(ctx context.Context, page scrapemate.BrowserPage, maxDepth int, scrollSelector string) (int, error) {
+	const expr = `async (selector) => {
+		const feed = document.querySelector(selector);
+		if (!feed) throw new Error('Maps results feed is missing');
+		const seen = window.__mapscoutListingLinks || (window.__mapscoutListingLinks = new Set());
+		const collect = () => {
+			for (const a of feed.querySelectorAll('[role="article"] a[href], div[jsaction] > a[href]')) {
+				if (a.href && a.href.includes('/maps/place/')) seen.add(a.href);
+			}
+		};
+		collect();
+		const before = seen.size;
+		const start = Date.now();
+		let lastChange = start;
+		let previous = before;
+		feed.scrollTop = feed.scrollHeight;
+		while (Date.now() - start < 15000) {
+			await new Promise(resolve => setTimeout(resolve, 250));
+			collect();
+			if (seen.size !== previous) { previous = seen.size; lastChange = Date.now(); }
+			// Google may show loading skeletons while new articles are pending.
+			const loading = [...feed.querySelectorAll('.uj8Yqe .VjANhb')].some(e => e.getClientRects().length);
+			if (seen.size > before && !loading && Date.now() - lastChange >= 1000) break;
+			// The feed can grow after the initial scroll. Keep reaching its new
+			// bottom so the next batch is requested as placeholders resolve.
+			feed.scrollTop = feed.scrollHeight;
+		}
+		// Recreate missing anchors for the upstream parser when Google has
+		// recycled earlier article nodes while scrolling.
+		const current = new Set([...feed.querySelectorAll('div[jsaction] > a[href]')].map(a => a.href));
+		for (const href of seen) {
+			if (current.has(href)) continue;
+			const wrapper = document.createElement('div');
+			wrapper.setAttribute('jsaction', '');
+			const link = document.createElement('a');
+			link.href = href;
+			wrapper.appendChild(link);
+			feed.appendChild(wrapper);
+		}
+		return seen.size - before;
+	}`
+	for i := 0; i < maxDepth; i++ {
+		if err := ctx.Err(); err != nil { return i, err }
+		result, err := page.Eval(expr, scrollSelector)
+		if err != nil { return i, err }
+		var added float64
+		switch value := result.(type) {
+		case int: added = float64(value)
+		case float64: added = value
+		default: return i, fmt.Errorf("listing count is not a number, got %T", result)
+		}
+		if added == 0 { return i + 1, nil }
+	}
+	return maxDepth, nil
+}
+

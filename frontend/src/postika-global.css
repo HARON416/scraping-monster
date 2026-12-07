@@ -1,0 +1,162 @@
+:root {
+  --font-ui: "Inter", sans-serif;
+  --ui-title-size: 1.5rem;
+  --ui-body-size: 1.3rem;
+  --ui-small-size: 1.2rem;
+  --ui-title-weight: 400;
+  --ui-label-weight: 400;
+  --ui-space: 1.6rem;
+  --ui-field-gap: .8rem;
+  --ui-panel-radius: .1rem;
+  --ui-input-radius: .1rem;
+  font-family: var(--font-ui);
+  font-optical-sizing: auto;
+  color: var(--text);
+  background: var(--bg);
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+}
+
+* {
+  padding: 0;
+  margin: 0;
+  box-sizing: border-box;
+  scrollbar-color: var(--scrollbar) transparent;
+  scrollbar-width: auto;
+}
+
+html {
+  font-size: 62.5%;
+}
+
+/* Title bars keep the desktop window controls in their usual positions.
+   Dialogs opened from those bars still follow the selected reading direction. */
+html[dir="rtl"] .ui-dialog { direction: rtl; }
+html[dir="ltr"] .ui-dialog { direction: ltr; }
+
+/* Native windows own the viewport. Only their content panes may scroll.
+   Unlike hidden, clip also stops focus/scrollIntoView from scrolling a frame;
+   document scrolling or elastic overscroll must never move the title bar. */
+html,
+body {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  overflow: clip;
+  overscroll-behavior: none;
+}
+
+#app {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  overflow: clip;
+  overscroll-behavior: none;
+}
+
+textarea,
+[contenteditable='true'],
+[role='listbox'] {
+  overscroll-behavior: contain;
+}
+
+/* The desktop WebKit view supports custom scrollbars. Reset the standard
+   color so it does not override the WebKit scrollbar pseudo-elements. */
+@supports selector(::-webkit-scrollbar) {
+  * { scrollbar-color: auto; scrollbar-width: auto; }
+  ::-webkit-scrollbar {
+    width: 0.8rem;
+    height: 0.8rem;
+    background-color: transparent;
+  }
+  ::-webkit-scrollbar-track,
+  ::-webkit-scrollbar-track-piece { background-color: transparent; }
+  ::-webkit-scrollbar-thumb { background-color: var(--scrollbar); }
+}
+
+body {
+  font-size: var(--ui-body-size);
+  min-width: 32rem;
+}
+
+button,
+input,
+textarea,
+select {
+  font: inherit;
+  border-radius: .1rem;
+}
+
+/* Shared sizing and states for workflow actions. */
+.action-button {
+  display: flex;
+  min-height: 4rem;
+  padding: .9rem 1.6rem;
+  align-items: center;
+  justify-content: center;
+  gap: .6rem;
+  border: .1rem solid var(--border);
+  border-radius: .1rem;
+  font-size: var(--ui-body-size);
+  font-weight: var(--ui-label-weight);
+  cursor: pointer;
+}
+
+.action-button--primary { border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
+.action-button--secondary { background: var(--surface); color: var(--text-secondary); }
+.action-button--primary:hover:not(:disabled) { background: var(--accent-hover); }
+.action-button--secondary:hover:not(:disabled) { background: var(--surface-hover); }
+.action-button:disabled { opacity: .45; cursor: not-allowed; }
+.action-button:focus-visible { outline: .2rem solid var(--accent); outline-offset: .3rem; }
+
+input,
+textarea,
+select {
+  color: var(--text);
+}
+
+input::placeholder,
+textarea::placeholder {
+  color: var(--text-muted);
+  opacity: 1;
+}
+
+/* Shared dialog chrome follows the Facebook page dialog. Components own
+   their widths and scrolling layouts; typography and controls stay shared. */
+.ui-dialog {
+  --wails-draggable: no-drag;
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  padding: 0;
+  max-width: none;
+  border: 0.1rem solid var(--border-strong);
+  border-radius: var(--ui-panel-radius);
+  background: var(--surface);
+  color: var(--text);
+  font-size: var(--ui-body-size);
+  box-shadow: 0 1rem 5rem var(--shadow-strong);
+}
+.ui-dialog::backdrop { background: rgb(0 0 0 / 40%); }
+.ui-dialog-heading { display: flex; align-items: center; justify-content: space-between; flex-shrink: 0; gap: var(--ui-space); padding: 1.2rem var(--ui-space) .8rem; }
+.ui-title { color: var(--text-strong); font-size: var(--ui-title-size); font-weight: var(--ui-title-weight); line-height: 1.5; letter-spacing: normal; }
+.ui-dialog-close { display: inline-flex; align-items: center; justify-content: center; min-height: 3.2rem; flex-shrink: 0; padding: .7rem 1rem; border: 0.1rem solid var(--border); border-radius: .1rem; background: var(--surface); color: var(--text); font: inherit; cursor: pointer; }
+.ui-dialog-close:not(:disabled):hover { background: var(--surface-hover); }
+.ui-dialog-close:disabled { opacity: .5; cursor: default; }
+.ui-dialog-close:focus-visible { outline: 0.2rem solid var(--focus); outline-offset: -2px; }
+.ui-dialog-footer { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 1rem; padding: var(--ui-space); border-top: 0.1rem solid var(--border); }
+.ui-window { background: var(--surface); color: var(--text); font-size: var(--ui-body-size); }
+.ui-input { width: 100%; min-width: 0; padding: 1.2rem; border: 0.1rem solid var(--border-strong); border-radius: var(--ui-input-radius); background: var(--surface); color: var(--text); font-size: var(--ui-body-size); }
+.ui-input:focus-visible { outline: 0.2rem solid var(--focus); outline-offset: 0.2rem; }
+
+.post-rich-content { color: var(--text); font-size: 1.5rem; line-height: 1.7; overflow-wrap: anywhere; }
+.post-rich-content p { margin: 0 0 .8rem; min-height: 1.7em; }
+.post-rich-content strong, .post-bold { font-weight: 700; }
+.post-rich-content em, .post-italic { font-style: italic; }
+.post-rich-content h1 { font-size: 2.5rem; line-height: 1.35; margin: 1.2rem 0 .8rem; }
+.post-rich-content h2 { font-size: 2rem; line-height: 1.4; margin: 1rem 0 .6rem; }
+.post-rich-content ul, .post-rich-content ol { padding-inline-start: 2.6rem; margin: .8rem 0; }
+.post-rich-content ul { list-style: disc; }
+.post-rich-content ol { list-style: decimal; }
+.post-rich-content blockquote { border-inline-start: 0.3rem solid var(--border-accent); padding-inline-start: 1.4rem; margin: 1rem 0; color: var(--text-secondary); }

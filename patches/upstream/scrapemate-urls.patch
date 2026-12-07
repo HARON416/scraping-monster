@@ -1,0 +1,42 @@
+--- a/job.go
++++ b/job.go
+@@ -236,14 +236,19 @@
+ 		urlvals.Add(k, j.URLParams[k])
+ 	}
+ 
+-	var u string
+-	if len(urlvals) > 0 {
+-		u = fmt.Sprintf("%s?%s", j.URL, urlvals.Encode())
+-	} else {
+-		u = j.URL
++	if len(urlvals) == 0 {
++		return j.URL
+ 	}
+-
+-	return u
++	parsed, err := url.Parse(j.URL)
++	if err != nil {
++		return j.URL
++	}
++	query := parsed.Query()
++	for key, values := range urlvals {
++		query[key] = values
++	}
++	parsed.RawQuery = query.Encode()
++	return parsed.String()
+ }
+ 
+ // GetHeaders returns the headers to use
+--- /dev/null
++++ b/review_url_regression_test.go
+@@ -0,0 +1,10 @@
++package scrapemate
++import (
++ "net/url"
++ "testing"
++)
++func TestReviewURLExistingQuery(t *testing.T) {
++ j := Job{URL:"https://www.google.com/maps/place/test?authuser=0&hl=fr#reviews",URLParams:map[string]string{"hl":"en"}}
++ u,err:=url.Parse(j.GetFullURL()); if err!=nil {t.Fatal(err)}
++ if u.Query().Get("authuser")!="0" || u.Query().Get("hl")!="en" || len(u.Query()["hl"])!=1 || u.Fragment!="reviews" {t.Fatalf("unexpected URL %s",j.GetFullURL())}
++}

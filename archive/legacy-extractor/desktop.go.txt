@@ -1,0 +1,208 @@
+//go:build desktop
+
+package main
+
+import (
+	"context"
+	"embed"
+	"fmt"
+	"log"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/go-rod/rod"
+	"github.com/go-rod/rod/lib/launcher"
+	"github.com/go-rod/rod/lib/proto"
+	"github.com/wailsapp/wails/v3/pkg/application"
+)
+
+//go:embed all:frontend/dist
+var assets embed.FS
+
+type scrapeStatus struct {
+	Running bool       `json:"running"`
+	Phase   string     `json:"phase"`
+	Message string     `json:"message"`
+	Results []business `json:"results"`
+	Total   int        `json:"total"`
+	Elapsed string     `json:"elapsed"`
+}
+type ScrapeService struct {
+	mu     sync.Mutex
+	status scrapeStatus
+	cancel context.CancelFunc
+}
+
+func (s *ScrapeService) Status() scrapeStatus {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	copy := s.status
+	copy.Results = append([]business{}, s.status.Results...)
+	return copy
+}
+func (s *ScrapeService) Start(keyword, country, location string) error {
+	keyword, country, location = strings.TrimSpace(keyword), strings.TrimSpace(country), strings.TrimSpace(location)
+	if keyword == "" || country == "" || location == "" {
+		return fmt.Errorf("Enter a keyword, country, and state or city.")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.status.Running {
+		return fmt.Errorf("A search is already running.")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s.cancel = cancel
+	s.status = scrapeStatus{Running: true, Phase: "running", Message: "Starting Chrome…", Results: []business{}}
+	go s.run(ctx, localSearchURL(keyword, country, location))
+	return nil
+}
+func (s *ScrapeService) Stop() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cancel != nil {
+		s.cancel()
+		s.status.Message = "Stopping…"
+	}
+}
+func (s *ScrapeService) setMessage(msg string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.status.Message = msg
+}
+func (s *ScrapeService) setOutcome(phase, message string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.status.Phase = phase
+	s.status.Message = message
+}
+
+func (s *ScrapeService) run(ctx context.Context, target string) {
+	start := time.Now()
+	defer func() {
+		s.mu.Lock()
+		s.status.Running = false
+		s.status.Elapsed = time.Since(start).Round(time.Second).String()
+		s.cancel = nil
+		s.mu.Unlock()
+	}()
+	fail := func(err error) {
+		if ctx.Err() != nil {
+			s.setOutcome("stopped", "Search stopped. Any collected results are available to export.")
+		} else {
+			s.setOutcome("error", err.Error())
+		}
+	}
+	chrome, found := launcher.LookPath()
+	if !found {
+		fail(fmt.Errorf("Chrome or Chromium was not found. Install a browser and try again."))
+		return
+	}
+	config, err := os.UserConfigDir()
+	if err != nil {
+		fail(err)
+		return
+	}
+	dir := filepath.Join(config, "mapscraper", "browser_profile")
+	if err = os.MkdirAll(dir, 0700); err != nil {
+		fail(err)
+		return
+	}
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		fail(err)
+		return
+	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	listener.Close()
+	l := newBrowserLauncher(chrome, dir, port).Context(ctx)
+	control, err := l.Launch()
+	if err != nil {
+		fail(fmt.Errorf("Could not launch Chrome. Check that the browser profile is not already in use, then try again."))
+		return
+	}
+	browser := rod.New().ControlURL(control).Context(ctx).NoDefaultDevice()
+	if err = browser.Connect(); err != nil {
+		l.Kill()
+		fail(err)
+		return
+	}
+	defer func() { _ = browser.Context(context.Background()).Close() }()
+	page, err := browser.Page(proto.TargetCreateTarget{URL: target})
+	if err != nil {
+		fail(err)
+		return
+	}
+	s.setMessage("Waiting for results. Complete any prompt in Chrome.")
+	var results []business
+	deadline := time.Now().Add(90 * time.Second)
+	count := 0
+	var stable time.Time
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			fail(ctx.Err())
+			return
+		}
+		results, err = readBusinesses(page)
+		if err != nil {
+			// The first navigation can replace the execution context while
+			// Google is loading; retry until the page settles or times out.
+			if ctx.Err() != nil {
+				fail(ctx.Err())
+				return
+			}
+			time.Sleep(time.Second)
+			continue
+		}
+		if len(results) > 0 {
+			if len(results) != count {
+				count = len(results)
+				stable = time.Now()
+			}
+			if time.Since(stable) >= 2*time.Second {
+				break
+			}
+		}
+		time.Sleep(time.Second)
+	}
+	if len(results) == 0 {
+		fail(fmt.Errorf("No results appeared. Check Chrome for a prompt or changed page layout."))
+		return
+	}
+	s.mu.Lock()
+	s.status.Total = len(results)
+	s.mu.Unlock()
+	for i, item := range results {
+		if ctx.Err() != nil {
+			fail(ctx.Err())
+			return
+		}
+		s.setMessage(fmt.Sprintf("Reading %d of %d: %s", i+1, len(results), item.Name))
+		detail, e := scrapeDetails(page, item)
+		if e != nil {
+			item.Error = e.Error()
+		} else {
+			item = detail
+		}
+		item.ID = ""
+		s.mu.Lock()
+		s.status.Results = append(s.status.Results, item)
+		s.mu.Unlock()
+	}
+	if ctx.Err() != nil {
+		fail(ctx.Err())
+		return
+	}
+	s.setOutcome("complete", "Search complete.")
+}
+func main() {
+	service := &ScrapeService{}
+	app := application.New(application.Options{Name: "Mapscout", Description: "Local business research", Services: []application.Service{application.NewService(service)}, Assets: application.AssetOptions{Handler: application.AssetFileServerFS(assets)}, Mac: application.MacOptions{ApplicationShouldTerminateAfterLastWindowClosed: true}})
+	app.Window.NewWithOptions(application.WebviewWindowOptions{Name: "main", Title: "Mapscout", Width: 1440, Height: 900, MinWidth: 900, MinHeight: 640, BackgroundColour: application.NewRGB(255, 255, 255), URL: "/", Frameless: true})
+	if err := app.Run(); err != nil {
+		log.Fatal(err)
+	}
+}
